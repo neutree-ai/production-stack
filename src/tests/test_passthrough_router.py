@@ -114,6 +114,8 @@ class TestRouteOrdering:
                 "/{workspace}/{endpoint}/v1/chat/completions",
             ),
             ("/ws/ep/v1/models", "/{workspace}/{endpoint}/v1/models"),
+            ("/ws/ep/v1/responses", "/{workspace}/{endpoint}/v1/responses"),
+            ("/ws/ep/v1/messages", "/{workspace}/{endpoint}/v1/messages"),
             ("/ws/ep/health", "/{workspace}/{endpoint}/health"),
             ("/v1/files/abc", "/v1/files/{file_id}"),
             ("/v1/files/abc/content", "/v1/files/{file_id}/content"),
