@@ -72,6 +72,7 @@ _HOP_BY_HOP_HEADERS = {
     "te",  # codespell:ignore
     "trailer",
 }
+_STRIPPED_RESPONSE_HEADERS = _HOP_BY_HOP_HEADERS | {"content-encoding", "x-request-id"}
 
 
 async def _listen_for_disconnect(request: Request) -> None:
@@ -173,7 +174,6 @@ async def process_request(
         raise HTTPException(status=400, detail="Request body is not JSON parsable.")
 
     first_token = False
-    total_len = 0
     start_time = time.time()
     request_stats_monitor = request.app.state.request_stats_monitor
     request_stats_monitor.on_new_request(backend_url, request_id, start_time)
@@ -183,8 +183,16 @@ async def process_request(
         k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
     }
 
-    # For non-streaming requests, collect the full response to cache it properly
-    full_response = bytearray()
+    cache_response = (
+        request.app.state.semantic_cache_available
+        and endpoint == "/v1/chat/completions"
+        and request.method == "POST"
+        and not is_streaming
+    )
+    run_callbacks = bool(
+        background_tasks and getattr(request.app.state, "callbacks", None)
+    )
+    full_response = bytearray() if cache_response or run_callbacks else None
 
     success = False
     outcome = "client_disconnected"
@@ -203,13 +211,11 @@ async def process_request(
             yield backend_response.headers, backend_response.status
             # Stream response content.
             async for chunk in backend_response.content.iter_any():
-                total_len += len(chunk)
                 if not first_token:
                     first_token = True
                     request_stats_monitor.on_request_response(
                         backend_url, request_id, time.time()
                     )
-                # For non-streaming requests, collect the full response
                 if full_response is not None:
                     full_response.extend(chunk)
                 yield chunk
@@ -243,16 +249,14 @@ async def process_request(
                 active_after,
             )
 
-    # if debug_request:
-    #    logger.debug(f"Finished the request with request id: {debug_request.headers.get('x-request-id', None)} at {time.time()}")
-    # Store in semantic cache if applicable
-    # Use the full response for non-streaming requests, or the last chunk for streaming
-    if request.app.state.semantic_cache_available:
-        cache_chunk = bytes(full_response) if not is_streaming else chunk
+    if cache_response:
         await store_in_semantic_cache(
-            endpoint=endpoint, method=request.method, body=body, chunk=cache_chunk
+            endpoint=endpoint,
+            method=request.method,
+            body=body,
+            chunk=bytes(full_response),
         )
-    if background_tasks and getattr(request.app.state, "callbacks", None):
+    if run_callbacks:
         background_tasks.add_task(
             request.app.state.callbacks.post_request, request, full_response
         )
@@ -484,13 +488,17 @@ async def route_general_request(
             content={"error": "Backend request timed out."},
             headers={"X-Request-Id": request_id},
         )
-    headers_dict = {key: value for key, value in headers.items()}
+    # aiohttp decodes the upstream body and ASGI frames it for the client.
+    headers_dict = {
+        key: value
+        for key, value in headers.items()
+        if key.lower() not in _STRIPPED_RESPONSE_HEADERS
+    }
     headers_dict["X-Request-Id"] = request_id
     return _ProxyStreamingResponse(
         stream_generator,
         status_code=status,
         headers=headers_dict,
-        media_type="text/event-stream",
     )
 
 

@@ -18,13 +18,14 @@ import bisect
 import concurrent.futures
 import enum
 import hashlib
+import json
 import math
 import random
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 import requests
 from fastapi import Request
@@ -427,6 +428,48 @@ class KvawareRouter(RoutingInterface):
             return self.instance_id_to_ip[queried_instance_ids[0]]
 
 
+def _content_text(content) -> str:
+    """Read a string or the text blocks of one message, ignoring other media."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return " ".join(
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and isinstance(block.get("text"), str)
+        and block["text"]
+    )
+
+
+def _conversation_turns(payload: Dict) -> Iterator[Tuple[str, str]]:
+    """Yield top-level instructions, followed by each message role and its text."""
+    if "messages" in payload:
+        system = _content_text(payload.get("system"))
+        items = payload["messages"]
+        default_role = ""
+    else:
+        system = _content_text(payload.get("instructions"))
+        items = payload.get("input")
+        default_role = "user"
+
+    if system:
+        yield "instructions", system
+    if isinstance(items, str) and items:
+        yield default_role, items
+    elif isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                role = item.get("role", default_role)
+                text = _content_text(item.get("content", item.get("text")))
+            else:
+                role = default_role
+                text = _content_text(item)
+            if text:
+                yield role, text
+
+
 class PrefixAwareRouter(RoutingInterface):
     """
     Route the request to the appropriate engine URL by where the longest
@@ -468,31 +511,16 @@ class PrefixAwareRouter(RoutingInterface):
             longest prefix match)
         """
 
-        # Handle chat completions
-        if "messages" in request_json:
-            # Get the last message from the messages array
-            messages = request_json["messages"]
-            if messages:
-                # Concatenate all message content
-                prompt_parts = []
-                for message in messages:
-                    content = message.get("content", "")
-                    if isinstance(content, list):
-                        # Handle multimodal messages
-                        text_content = " ".join(
-                            part.get("text", "")
-                            for part in content
-                            if part.get("type") == "text"
-                        )
-                        prompt_parts.append(text_content)
-                    elif content is not None:
-                        prompt_parts.append(content)
-                prompt = "\n".join(prompt_parts)
-            else:
-                prompt = ""
+        if "messages" in request_json or "input" in request_json:
+            prompt = "\n".join(text for _, text in _conversation_turns(request_json))
         else:
-            # Handle regular completions
-            prompt = request_json["prompt"]
+            prompt = request_json.get("prompt")
+            if isinstance(prompt, list):
+                prompt = "\n".join(
+                    text for text in prompt if isinstance(text, str) and text
+                )
+        if not isinstance(prompt, str) or not prompt:
+            return random.choice(endpoints).url
 
         available_endpoints = set(endpoint.url for endpoint in endpoints)
         _, matched_endpoint = await self.hashtrie.longest_prefix_match(
@@ -835,73 +863,26 @@ class ConsistentHashRouter(RoutingInterface):
         )
 
     def _extract_cache_key(self, request_json: Dict, request_id: str) -> str:
-        """
-        Extract cache key from OpenAI-compatible chat completions payload.
+        """Hash the system text and first N user turns to preserve prefix affinity."""
+        if "messages" not in request_json and "input" not in request_json:
+            prompt = request_json.get("prompt")
+            return f"prompt:{prompt}" if prompt else str(request_id)
 
-        For chat completions, we hash based on:
-        1. System prompt (if present)
-        2. First N user messages (configurable)
-
-        This ensures that similar conversation contexts are routed to the same replica.
-
-        Args:
-            request_json: The request payload
-            request_id: Fallback request ID if cache key cannot be extracted
-
-        Returns:
-            Cache key string
-        """
-        if not request_json:
-            return str(request_id)
-
-        try:
-            cache_components = []
-
-            # Handle chat completions format
-            if "messages" in request_json:
-                messages = request_json.get("messages", [])
-                system_prompt = None
-                user_messages = []
-
-                for msg in messages:
-                    if isinstance(msg, dict):
-                        role = msg.get("role", "")
-                        content = msg.get("content", "")
-
-                        if role == "system":
-                            system_prompt = content
-                        elif role == "user":
-                            user_messages.append(content)
-                            # Early exit when we have enough user messages
-                            if len(user_messages) >= self._max_user_messages_for_cache:
-                                break
-
-                # Add system prompt to cache key
-                if system_prompt:
-                    cache_components.append(f"system:{system_prompt}")
-
-                # Add first N user messages
-                for i, user_msg in enumerate(user_messages):
-                    cache_components.append(f"user_{i}:{user_msg}")
-
-            # Handle regular completions format
-            elif "prompt" in request_json:
-                prompt = request_json.get("prompt", "")
-                cache_components.append(f"prompt:{prompt}")
-
-            # Join components
-            if cache_components:
-                cache_key = "|".join(cache_components)
-                logger.debug(f"Extracted cache key: {cache_key[:100]}...")
-                return cache_key
-            else:
-                # No recognizable format, fallback
-                logger.debug("No recognizable format, using request_id")
-                return str(request_id)
-
-        except Exception as e:
-            logger.warning(f"Error extracting cache key: {e}, using request_id")
-            return str(request_id)
+        components = []
+        system = ""
+        users = []
+        for role, text in _conversation_turns(request_json):
+            if role == "instructions":
+                components.append(f"system:{text}")
+            elif role == "system":
+                system = text
+            elif role == "user" and len(users) < self._max_user_messages_for_cache:
+                users.append(f"user_{len(users)}:{text}")
+                if len(users) == self._max_user_messages_for_cache:
+                    break
+        if system:
+            components.append(f"system:{system}")
+        return "|".join(components + users) or str(request_id)
 
     def _get_replica_load(self, url: str) -> Optional[int]:
         """
@@ -1277,41 +1258,22 @@ class StaticHashRouter(RoutingInterface):
         return int(hash_obj.hexdigest()[:16], 16)
 
     def _extract_payload_key(self, request_json: Dict, request_id: str) -> str:
-        """
-        Extract payload key from request for hashing.
-
-        Similar to ConsistentHashRouter, but we extract the entire message payload
-        for more deterministic routing.
-
-        Args:
-            request_json: The request payload
-            request_id: Fallback request ID if payload key cannot be extracted
-
-        Returns:
-            Payload key string
-        """
-        if not request_json:
+        """Hash the full conversation, keeping existing Chat and completion keys."""
+        if "messages" not in request_json and "input" not in request_json:
+            prompt = request_json.get("prompt")
+            return f"prompt:{prompt}" if prompt else str(request_id)
+        if not any(_conversation_turns(request_json)):
             return str(request_id)
-
-        try:
-            # For chat completions, hash all messages
-            if "messages" in request_json:
-                messages = request_json.get("messages", [])
-                # Serialize messages to a string
-                message_str = str(messages)
-                return f"messages:{message_str}"
-
-            # For regular completions, hash the prompt
-            elif "prompt" in request_json:
-                prompt = request_json.get("prompt", "")
-                return f"prompt:{prompt}"
-
-            # Fallback to request ID
-            return str(request_id)
-
-        except Exception as e:
-            logger.warning(f"Error extracting payload key: {e}, using request_id")
-            return str(request_id)
+        if "messages" in request_json:
+            messages = request_json["messages"]
+            if "system" not in request_json:
+                return f"messages:{messages}"
+            return "messages:" + json.dumps(
+                [request_json["system"], messages], sort_keys=True
+            )
+        return "input:" + json.dumps(
+            [request_json.get("instructions"), request_json["input"]], sort_keys=True
+        )
 
     def _sync_replicas(
         self,

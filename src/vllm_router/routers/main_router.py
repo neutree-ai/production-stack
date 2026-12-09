@@ -23,6 +23,10 @@ from fastapi.responses import JSONResponse, Response
 from vllm_router.dynamic_config import get_dynamic_config_watcher
 from vllm_router.log import init_logger
 from vllm_router.protocols import ModelCard, ModelList
+from vllm_router.routers.passthrough_router import (
+    _passthrough_endpoints,
+    route_passthrough_request,
+)
 from vllm_router.service_discovery import get_service_discovery
 from vllm_router.services.request_service.request import (
     route_general_request,
@@ -68,6 +72,36 @@ async def route_chat_completion(
         background_tasks,
         workspace,
         endpoint,
+    )
+
+
+async def _route_protocol_request(
+    workspace, endpoint, upstream_path, request, background_tasks
+):
+    if _passthrough_endpoints(workspace, endpoint):
+        return await route_passthrough_request(
+            workspace, endpoint, upstream_path, request
+        )
+    return await route_general_request(
+        request, f"/{upstream_path}", background_tasks, workspace, endpoint
+    )
+
+
+@main_router.post("/{workspace}/{endpoint}/v1/responses")
+async def route_responses(
+    workspace: str, endpoint: str, request: Request, background_tasks: BackgroundTasks
+):
+    return await _route_protocol_request(
+        workspace, endpoint, "v1/responses", request, background_tasks
+    )
+
+
+@main_router.post("/{workspace}/{endpoint}/v1/messages")
+async def route_messages(
+    workspace: str, endpoint: str, request: Request, background_tasks: BackgroundTasks
+):
+    return await _route_protocol_request(
+        workspace, endpoint, "v1/messages", request, background_tasks
     )
 
 
